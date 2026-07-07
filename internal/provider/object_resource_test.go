@@ -2,69 +2,110 @@
 
 package provider
 
-import "testing"
+import (
+	"encoding/json"
+	"sort"
+	"testing"
+)
 
-func TestSubsetMatches(t *testing.T) {
+func sortedKeys(m map[string]string) []string {
+	ks := make([]string, 0, len(m))
+	for k := range m {
+		ks = append(ks, k)
+	}
+	sort.Strings(ks)
+	return ks
+}
+
+// reconcileBody produces the planned body: EXACTLY the declared (config) keys (a
+// NestedType map's planned key set must equal config's — unmanaged keys are dropped,
+// and kept out of state by Read's projection). For each declared key it keeps the
+// prior value on a recursive value-subset match (0-diff, incl. a thin object/array
+// that omits server metadata), else takes config. Each planned[k] is config[k] or
+// prior[k] — legal per element for a NestedType map. Unmanaged device fields are not
+// in the result; the Update PUT re-fetches them from the device so the whole-object
+// write does not clobber them.
+func TestReconcileBody(t *testing.T) {
 	cases := []struct {
-		name        string
-		prior, cfg  string
-		wantMatched bool
+		name       string
+		prior, cfg map[string]string
+		want       map[string]string
 	}{
 		{
-			name:        "config subset of full device object — match (0-diff)",
-			prior:       `{"vlan_id":40,"name":"IOT","uri":"/vlans/40","type":"VT_STATIC","is_voice_enabled":false}`,
-			cfg:         `{"vlan_id":40,"name":"IOT"}`,
-			wantMatched: true,
+			name:  "config subset — declared keys keep prior; unmanaged NOT in result (dropped)",
+			prior: map[string]string{"vlan_id": `40`, "name": `"IOT"`, "uri": `"/vlans/40"`, "type": `"VT_STATIC"`, "is_voice_enabled": `false`},
+			cfg:   map[string]string{"vlan_id": `40`, "name": `"IOT"`},
+			want:  map[string]string{"vlan_id": `40`, "name": `"IOT"`},
 		},
 		{
-			name:        "declared key drifted — no match (update)",
-			prior:       `{"vlan_id":40,"name":"IOT-OLD","uri":"/vlans/40"}`,
-			cfg:         `{"vlan_id":40,"name":"IOT"}`,
-			wantMatched: false,
+			name:  "declared scalar changed — that key takes config; only declared keys present",
+			prior: map[string]string{"vlan_id": `40`, "name": `"IOT-OLD"`, "uri": `"/vlans/40"`},
+			cfg:   map[string]string{"vlan_id": `40`, "name": `"IOT"`},
+			want:  map[string]string{"vlan_id": `40`, "name": `"IOT"`},
 		},
 		{
-			name:        "declared key missing on device — no match",
-			prior:       `{"vlan_id":40,"uri":"/vlans/40"}`,
-			cfg:         `{"vlan_id":40,"name":"IOT"}`,
-			wantMatched: false,
+			name:  "thin nested object subset of live (server metadata) — key kept at prior full value",
+			prior: map[string]string{"default_gateway": `{"version":"IAV_IP_V4","octets":"192.168.2.1"}`, "name": `"sw"`},
+			cfg:   map[string]string{"default_gateway": `{"octets":"192.168.2.1"}`, "name": `"sw"`},
+			want:  map[string]string{"default_gateway": `{"version":"IAV_IP_V4","octets":"192.168.2.1"}`, "name": `"sw"`},
 		},
 		{
-			name:        "key order / whitespace insensitive — match",
-			prior:       `{"name":"IOT","vlan_id":40}`,
-			cfg:         "{\n  \"vlan_id\": 40,\n  \"name\": \"IOT\"\n}",
-			wantMatched: true,
+			name:  "nested object value drift — that key takes config (only declared keys present)",
+			prior: map[string]string{"default_gateway": `{"version":"IAV_IP_V4","octets":"192.168.2.1"}`, "uri": `"/system"`},
+			cfg:   map[string]string{"default_gateway": `{"version":"IAV_IP_V4","octets":"192.168.2.254"}`},
+			want:  map[string]string{"default_gateway": `{"version":"IAV_IP_V4","octets":"192.168.2.254"}`},
 		},
 		{
-			name:        "nested object value compared structurally — match",
-			prior:       `{"default_gateway":{"version":"IAV_IP_V4","octets":"192.168.2.1"},"name":"sw"}`,
-			cfg:         `{"default_gateway":{"octets":"192.168.2.1","version":"IAV_IP_V4"}}`,
-			wantMatched: true,
+			name:  "declared list grows — that key takes config (only declared keys present)",
+			prior: map[string]string{"tagged": `[40,50]`, "uri": `"/vlans-ports/Trk1"`},
+			cfg:   map[string]string{"tagged": `[40,50,58,82]`},
+			want:  map[string]string{"tagged": `[40,50,58,82]`},
 		},
 		{
-			name:        "nested object value drift — no match",
-			prior:       `{"default_gateway":{"version":"IAV_IP_V4","octets":"192.168.2.1"}}`,
-			cfg:         `{"default_gateway":{"version":"IAV_IP_V4","octets":"192.168.2.254"}}`,
-			wantMatched: false,
-		},
-		{
-			name:        "list value compared in order — match",
-			prior:       `{"tagged":[40,50,58,82],"id":"Trk1"}`,
-			cfg:         `{"tagged":[40,50,58,82]}`,
-			wantMatched: true,
-		},
-		{
-			name:        "invalid prior JSON — no match (fall back to diff)",
-			prior:       `not json`,
-			cfg:         `{"a":1}`,
-			wantMatched: false,
+			name:  "newly declared key not on device — taken from config",
+			prior: map[string]string{"name": `"sw"`},
+			cfg:   map[string]string{"name": `"sw"`, "location": `"rack-3"`},
+			want:  map[string]string{"name": `"sw"`, "location": `"rack-3"`},
 		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := subsetMatches(tc.prior, tc.cfg); got != tc.wantMatched {
-				t.Fatalf("subsetMatches() = %v, want %v", got, tc.wantMatched)
+			got := reconcileBody(tc.prior, tc.cfg)
+			if len(got) != len(tc.want) {
+				t.Fatalf("reconcileBody() keys=%v, want=%v", sortedKeys(got), sortedKeys(tc.want))
+			}
+			for k, wv := range tc.want {
+				gv, ok := got[k]
+				if !ok || !jsonEqual(json.RawMessage(gv), json.RawMessage(wv)) {
+					t.Fatalf("reconcileBody()[%q] = %q, want %q", k, gv, wv)
+				}
 			}
 		})
+	}
+}
+
+// objectToBody splits a full object into per-key JSON fragments; bodyToJSON
+// reassembles them type-exactly. The round-trip must be structurally identical.
+func TestObjectBodyRoundTrip(t *testing.T) {
+	full := `{"name":"IOT","vlan_id":40,"is_voice_enabled":false,"type":"VT_STATIC","tagged":[40,50,58]}`
+	bm, err := objectToBody([]byte(full))
+	if err != nil {
+		t.Fatalf("objectToBody: %v", err)
+	}
+	for k, want := range map[string]string{"name": `"IOT"`, "vlan_id": `40`, "is_voice_enabled": `false`, "type": `"VT_STATIC"`} {
+		if !jsonEqual(json.RawMessage(bm[k]), json.RawMessage(want)) {
+			t.Fatalf("objectToBody[%q] = %q, want %q", k, bm[k], want)
+		}
+	}
+	out, err := bodyToJSON(bm)
+	if err != nil {
+		t.Fatalf("bodyToJSON: %v", err)
+	}
+	if !jsonEqual(json.RawMessage(out), json.RawMessage(full)) {
+		t.Fatalf("round-trip mismatch:\n got  %s\n want %s", out, full)
+	}
+	if _, err := bodyToJSON(map[string]string{"bad": `not-json`}); err == nil {
+		t.Fatalf("bodyToJSON should reject a non-JSON value")
 	}
 }
 
